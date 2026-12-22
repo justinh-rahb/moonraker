@@ -909,6 +909,7 @@ class RFDevice(GpioDevice):
 #  Copyright 2016 softScheck GmbH
 class TPLinkSmartPlug(PowerDevice):
     START_KEY = 0xAB
+    REQUEST_TIMEOUT = 5.
     def __init__(self, config: ConfigHelper) -> None:
         super().__init__(config)
         self.timer = config.get("timer", "")
@@ -924,6 +925,19 @@ class TPLinkSmartPlug(PowerDevice):
         self.port = config.getint("port", 9999)
 
     async def _send_tplink_command(self,
+                                   command: str
+                                   ) -> Dict[str, Any]:
+        # Bound the whole command, including any child-outlet lookup.
+        try:
+            return await asyncio.wait_for(
+                self._send_tplink_request(command), self.REQUEST_TIMEOUT
+            )
+        except asyncio.TimeoutError:
+            msg = f"Error sending tplink command: {command}"
+            logging.exception(msg)
+            raise self.server.error(msg) from None
+
+    async def _send_tplink_request(self,
                                    command: str
                                    ) -> Dict[str, Any]:
         out_cmd: Dict[str, Any] = {}
@@ -951,6 +965,7 @@ class TPLinkSmartPlug(PowerDevice):
             raise self.server.error(f"Invalid tplink command: {command}")
         reader, writer = await asyncio.open_connection(
             self.addr, self.port, family=socket.AF_INET)
+        cancelled = False
         try:
             writer.write(self._encrypt(out_cmd))
             await writer.drain()
@@ -965,13 +980,18 @@ class TPLinkSmartPlug(PowerDevice):
                 retries -= 1
             if not retries:
                 raise self.server.error("Unable to read tplink packet")
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         except Exception:
             msg = f"Error sending tplink command: {command}"
             logging.exception(msg)
             raise self.server.error(msg)
         finally:
             writer.close()
-            await writer.wait_closed()
+            # Cancellation must not wait indefinitely for socket teardown.
+            if not cancelled:
+                await writer.wait_closed()
         return jsonw.loads(self._decrypt(data))
 
     def _encrypt(self, outdata: Dict[str, Any]) -> bytes:
